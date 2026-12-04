@@ -2,20 +2,26 @@
 //
 // Usage:
 //
-//	loccy [-no-blank] [-no-comments] [-report total|files|ext|breakdown] [PATH|GLOB...]
+//	loccy [-no-blank] [-no-comments] [-report total|files|ext|breakdown]
+//	      [-x PATTERN]... [-gitignore=false] [PATH|GLOB...]
 //
 // Defaults come from loccy.toml in the current folder, if present:
 //
 //	paths = ["src/", "tests/", "example/**/*.c"]
+//	exclude = ["vendor/", "*.gen.go"]
 //	report = "breakdown"
 //	no_blank = true
 //	no_comments = false
+//	gitignore = true
 //
-// Flags and path arguments override the file.
+// Flags and path arguments override the file, except -x, which adds to its
+// exclude list.
 //
 // Folders are searched recursively, skipping hidden entries such as .git.
 // Globs support ** for any number of directories, e.g. "src/**/*.go".
-// Binary files are skipped.
+// Binary files are skipped. Files inside folders and glob matches are
+// skipped if they match an exclude pattern or a .gitignore rule; paths named
+// directly are always counted, including everything in a named folder.
 package main
 
 import (
@@ -37,6 +43,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
+	ignore "github.com/sabhiram/go-gitignore"
 )
 
 // commentSyntax describes how a language writes comments.
@@ -94,10 +101,18 @@ type config struct {
 	Report     string   `toml:"report"`
 	NoBlank    bool     `toml:"no_blank"`
 	NoComments bool     `toml:"no_comments"`
+	Exclude    []string `toml:"exclude"`
+	Gitignore  bool     `toml:"gitignore"`
 }
 
+// listFlag is a flag that can be given more than once.
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ", ") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
 func main() {
-	cfg := config{Report: "ext"}
+	cfg := config{Report: "ext", Gitignore: true}
 	if md, err := toml.DecodeFile("loccy.toml", &cfg); err == nil {
 		if keys := md.Undecoded(); len(keys) > 0 {
 			fatalf("loccy.toml: unknown key %q", keys[0].String())
@@ -113,10 +128,14 @@ func main() {
 		"  files      lines per file\n"+
 		"  ext        files and lines per extension\n"+
 		"  breakdown  code, comment and blank lines")
+	gitignore := flag.Bool("gitignore", cfg.Gitignore, "skip files ignored by .gitignore")
+	excludes := listFlag(cfg.Exclude)
+	flag.Var(&excludes, "x", "skip files matching a .gitignore-style `pattern` (repeatable)")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: loccy [flags] [PATH|GLOB...]\n\nexample: loccy -no-blank -report files src/ tests/ 'example/**/*.c'\n\n"+
-			"Settings in ./loccy.toml (paths, report, no_blank, no_comments) are\n"+
-			"used as defaults; flags and path arguments override them.\n\nflags:")
+			"Settings in ./loccy.toml (paths, exclude, report, no_blank, no_comments,\n"+
+			"gitignore) are used as defaults; flags and path arguments override them,\n"+
+			"and -x adds to exclude.\n\nflags:")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -134,9 +153,17 @@ func main() {
 
 	// Collect files from every argument, deduplicated so overlapping arguments
 	// don't double count.
+	cwd, err := os.Getwd()
+	if err != nil {
+		fatalf("%v", err)
+	}
+	ig := &ignorer{cwd: cwd, gitignore: *gitignore, dirs: map[string]*ignoreDir{}}
+	if len(excludes) > 0 {
+		ig.excludes = ignore.CompileIgnoreLines(excludes...)
+	}
 	seen := map[string]string{} // absolute path -> path as shown
 	for _, arg := range paths {
-		if err := collect(arg, seen); err != nil {
+		if err := collect(arg, seen, ig); err != nil {
 			fatalf("%s: %v", arg, err)
 		}
 	}
@@ -254,9 +281,12 @@ func pct(n, of int) string {
 	return fmt.Sprintf("%.1f%%", 100*float64(n)/float64(of))
 }
 
-// collect adds the files named by arg to seen, keyed by absolute path. arg is a file, a folder
+// collect adds the files named by arg to seen, keyed by absolute path.
+// Files found inside folders or by globs are skipped if ig ignores them,
+// unless the folder (or the glob's fixed folder prefix) is itself ignored:
+// naming it directly means count what's in it. arg is a file, a folder
 // (searched recursively, skipping hidden entries) or a glob.
-func collect(arg string, seen map[string]string) error {
+func collect(arg string, seen map[string]string, ig *ignorer) error {
 	add := func(path string) {
 		abs, err := filepath.Abs(path)
 		if err != nil {
@@ -274,11 +304,14 @@ func collect(arg string, seen map[string]string) error {
 			return fmt.Errorf("invalid glob")
 		}
 		base, pattern := doublestar.SplitPattern(filepath.ToSlash(arg))
+		if base != "." && ig.ignored(base, true) {
+			ig = &ignorer{}
+		}
 		matched := false
 		err := doublestar.GlobWalk(os.DirFS(base), pattern, func(path string, d fs.DirEntry) error {
 			matched = true
-			if !d.IsDir() {
-				add(filepath.Join(base, path))
+			if path := filepath.Join(base, path); !d.IsDir() && !ig.ignored(path, false) {
+				add(path)
 			}
 			return nil
 		})
@@ -291,11 +324,14 @@ func collect(arg string, seen map[string]string) error {
 		add(arg)
 		return nil
 	}
+	if ig.ignored(arg, true) {
+		ig = &ignorer{}
+	}
 	return filepath.WalkDir(arg, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if path != arg && strings.HasPrefix(d.Name(), ".") {
+		if path != arg && (strings.HasPrefix(d.Name(), ".") || ig.ignored(path, d.IsDir())) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -306,6 +342,86 @@ func collect(arg string, seen map[string]string) error {
 		}
 		return nil
 	})
+}
+
+// ignorer decides which files to skip, from exclude patterns and .gitignore
+// files.
+type ignorer struct {
+	excludes  *ignore.GitIgnore // matched against paths relative to cwd; nil if none
+	cwd       string
+	gitignore bool
+	dirs      map[string]*ignoreDir // absolute dir -> its .gitignore info
+}
+
+type ignoreDir struct {
+	rules    *ignore.GitIgnore // the dir's .gitignore; nil if none
+	repoRoot bool              // the dir contains .git
+}
+
+func (ig *ignorer) dir(d string) *ignoreDir {
+	if info, ok := ig.dirs[d]; ok {
+		return info
+	}
+	info := &ignoreDir{}
+	if rules, err := ignore.CompileIgnoreFile(filepath.Join(d, ".gitignore")); err == nil {
+		info.rules = rules
+	}
+	if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+		info.repoRoot = true
+	}
+	ig.dirs[d] = info
+	return info
+}
+
+// ignored reports whether path matches an exclude pattern or, inside a git
+// repository, a .gitignore rule. The nearest .gitignore with a matching rule
+// decides, so deeper files override shallower ones.
+func (ig *ignorer) ignored(path string, isDir bool) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	suffix := "" // a trailing slash lets dir-only rules like "build/" match
+	if isDir {
+		suffix = "/"
+	}
+	if ig.excludes != nil {
+		if rel, err := filepath.Rel(ig.cwd, abs); err == nil && ig.excludes.MatchesPath(filepath.ToSlash(rel)+suffix) {
+			return true
+		}
+	}
+	if !ig.gitignore {
+		return false
+	}
+
+	// Dirs from the file's folder up to the repository root. Outside a
+	// repository, .gitignore files don't apply.
+	var chain []string
+	for d := filepath.Dir(abs); ; {
+		chain = append(chain, d)
+		if ig.dir(d).repoRoot {
+			break
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return false
+		}
+		d = parent
+	}
+	for _, d := range chain {
+		rules := ig.dir(d).rules
+		if rules == nil {
+			continue
+		}
+		rel, err := filepath.Rel(d, abs)
+		if err != nil {
+			continue
+		}
+		if matched, how := rules.MatchesPathHow(filepath.ToSlash(rel) + suffix); how != nil {
+			return matched
+		}
+	}
+	return false
 }
 
 // countFile counts the blank, comment-only and code lines in path. Comment

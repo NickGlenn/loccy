@@ -26,6 +26,7 @@ loccy src/ tests/ 'example/**/*.c'  # any mix
 - Folders skip hidden files and folders, such as `.git`.
 - Globs support `**` to match any number of folders. Quote them so your shell doesn't expand them first.
 - Binary files are skipped.
+- Files ignored by `.gitignore` or an `-x` pattern are skipped. See [Excluding files](#excluding-files).
 - A file matched by more than one argument is counted once.
 - An argument that matches nothing is an error.
 
@@ -36,8 +37,41 @@ loccy src/ tests/ 'example/**/*.c'  # any mix
 | `-report NAME` | Report to print: `total`, `files`, `ext` (default) or `breakdown` |
 | `-no-blank` | Don't count blank lines |
 | `-no-comments` | Don't count comment-only lines |
+| `-x PATTERN` | Skip files matching a `.gitignore`-style pattern. Repeatable |
+| `-gitignore=false` | Don't skip files ignored by `.gitignore` |
 
 `-no-blank` and `-no-comments` apply to every report, so totals always match.
+
+## Excluding files
+
+### Exclude patterns
+
+`-x` takes a pattern written the same way as a `.gitignore` line, matched against paths relative to the current folder:
+
+```sh
+loccy -x vendor/ -x node_modules/ .     # skip these folders anywhere
+loccy -x '*.gen.go' -x '*.min.js' .     # skip files by name
+loccy -x '/build/' .                    # skip only ./build, not src/build
+loccy -x 'src/**/testdata/' src/        # skip testdata folders under src
+```
+
+### .gitignore
+
+Inside a git repository, files ignored by `.gitignore` are skipped. This includes `.gitignore` files in subfolders, where a deeper file's rules take precedence. Outside a repository, `.gitignore` files have no effect.
+
+Turn it off with `-gitignore=false`, or `gitignore = false` in `loccy.toml`.
+
+loccy reads `.gitignore` files only. It doesn't read `.git/info/exclude` or your global git excludes file.
+
+### Naming a path directly
+
+A file, folder or glob folder you name directly is always counted, even if it's ignored. With `build/` in `.gitignore`:
+
+```sh
+loccy .               # skips build/
+loccy build/          # counts everything in build/
+loccy 'build/**/*.c'  # counts the .c files in build/
+```
 
 ## Reports
 
@@ -101,18 +135,21 @@ Put a `loccy.toml` in your project so running `loccy` with no arguments does the
 
 ```toml
 paths = ["src/", "tests/", "example/**/*.c"]
+exclude = ["vendor/", "*.gen.go"]
 report = "breakdown"
 no_blank = true
 no_comments = false
+gitignore = true
 ```
 
-Every key is optional. Flags and path arguments override the file:
+Every key is optional. Flags and path arguments override the file, except `-x`, which adds to `exclude`:
 
 ```sh
 loccy                       # uses everything in loccy.toml
 loccy -report total         # paths from loccy.toml, total report
 loccy lib/                  # counts lib/ instead of the configured paths
 loccy -no-blank=false       # counts blank lines even though the file says not to
+loccy -x tests/             # skips tests/ as well as the configured excludes
 ```
 
 Unknown keys are an error, so typos don't go unnoticed.
@@ -123,6 +160,7 @@ Code only, for a Go project:
 
 ```toml
 paths = ["**/*.go"]
+exclude = ["*_test.go", "*.pb.go"]
 no_blank = true
 no_comments = true
 ```
